@@ -69,6 +69,7 @@ pub struct VtScreen {
     csi_buf: String,
     utf8_carry: Vec<u8>,
     viewport_base_row: usize,
+    rows: usize,
 }
 
 impl Default for VtScreen {
@@ -90,7 +91,17 @@ impl VtScreen {
             csi_buf: String::with_capacity(32),
             utf8_carry: Vec::with_capacity(4),
             viewport_base_row: 0,
+            rows: 24,
         }
+    }
+
+    /// Screen height in rows. Must match the size reported to the PTY (TIOCSWINSZ) so that
+    /// absolute cursor addressing (CSI H) lands on the row the program expects.
+    pub fn set_rows(&mut self, rows: usize) {
+        self.rows = rows.max(1);
+        self.viewport_base_row = self
+            .viewport_base_row
+            .max(self.lines.len().saturating_sub(self.rows));
     }
 
     pub fn clear_all(&mut self) {
@@ -158,9 +169,9 @@ impl VtScreen {
         while self.lines.len() <= row {
             self.lines.push_back(TermLine::default());
         }
-        if self.lines.len() > 28 {
-            self.viewport_base_row = self.viewport_base_row.max(self.lines.len() - 28);
-        }
+        self.viewport_base_row = self
+            .viewport_base_row
+            .max(self.lines.len().saturating_sub(self.rows));
     }
 
     fn enforce_scrollback_limit(&mut self) {
@@ -238,7 +249,10 @@ impl VtScreen {
                     self.state = VtState::Ground;
                 }
                 'M' => {
-                    self.cursor_row = self.cursor_row.saturating_sub(1);
+                    self.cursor_row = self
+                        .cursor_row
+                        .saturating_sub(1)
+                        .max(self.viewport_base_row);
                     self.state = VtState::Ground;
                 }
                 _ => {
@@ -310,7 +324,7 @@ impl VtScreen {
 
             'A' => {
                 let n = parse_first_num(raw_params, 1);
-                self.cursor_row = self.cursor_row.saturating_sub(n);
+                self.cursor_row = self.cursor_row.saturating_sub(n).max(self.viewport_base_row);
             }
             'B' => {
                 let n = parse_first_num(raw_params, 1);
@@ -333,7 +347,7 @@ impl VtScreen {
             }
             'F' => {
                 let n = parse_first_num(raw_params, 1);
-                self.cursor_row = self.cursor_row.saturating_sub(n);
+                self.cursor_row = self.cursor_row.saturating_sub(n).max(self.viewport_base_row);
                 self.cursor_col = 0;
             }
             'G' => {
@@ -346,7 +360,7 @@ impl VtScreen {
                     .next()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1)
-                    .max(1);
+                    .clamp(1, self.rows);
                 let c = parts
                     .next()
                     .and_then(|s| s.parse::<usize>().ok())
@@ -668,6 +682,8 @@ impl TerminalSession {
             .to_string();
 
         let (cols, rows) = self.estimate_cols_rows();
+        self.last_cols_rows.set((cols, rows));
+        self.screen.borrow_mut().set_rows(rows as usize);
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -993,6 +1009,7 @@ impl TerminalSession {
                 let (cols, rows) = t.estimate_cols_rows();
                 if (cols, rows) != t.last_cols_rows.get() {
                     t.last_cols_rows.set((cols, rows));
+                    t.screen.borrow_mut().set_rows(rows as usize);
                     let ws = libc::winsize {
                         ws_row: rows,
                         ws_col: cols,
@@ -1557,5 +1574,39 @@ mod tests {
         vt.feed_bytes(b"Downloading 10%\rDownloading 100%\x1b[K");
         let rendered: String = vt.lines[0].cells.iter().map(|c| c.ch).collect();
         assert_eq!(rendered, "Downloading 100%");
+    }
+
+    fn line_texts(vt: &VtScreen) -> Vec<String> {
+        vt.lines
+            .iter()
+            .map(|l| l.cells.iter().map(|c| c.ch).collect())
+            .collect()
+    }
+
+    #[test]
+    fn vite_style_clear_screen_homes_to_top_of_real_viewport() {
+        let mut vt = VtScreen::new();
+        vt.set_rows(46);
+        vt.feed_bytes(b"$ npm run dev\r\nnpm notice run vite\r\n");
+        // Vite's clearScreen(): (rows - 1) newlines, cursor to 1;1, erase below
+        let mut clear = "\r\n".repeat(45).into_bytes();
+        clear.extend_from_slice(b"\x1b[1;1H\x1b[0J");
+        vt.feed_bytes(&clear);
+        vt.feed_bytes(b"VITE ready\r\n");
+        assert_eq!(
+            line_texts(&vt),
+            vec!["$ npm run dev", "npm notice run vite", "VITE ready", ""]
+        );
+    }
+
+    #[test]
+    fn cursor_addressing_stays_inside_viewport() {
+        let mut vt = VtScreen::new();
+        vt.set_rows(10);
+        vt.feed_bytes(b"a\r\nb\r\n\x1b[999;1Hz");
+        assert_eq!(vt.lines.len(), 10, "CSI 999;1H must clamp to last row");
+        assert_eq!(vt.cursor_row, 9);
+        vt.feed_bytes(b"\x1b[50Ay");
+        assert_eq!(vt.cursor_row, 0, "CSI 50A must stop at top row");
     }
 }
